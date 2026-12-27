@@ -39,8 +39,10 @@ This adds an **MP3 Converter** icon to your desktop and menu. If they are missin
 
 1. Choose the folder with your songs.
 2. Choose where to save the MP3s.
-3. Tick the songs you want: all, new only, or one by one.
+3. Tick the songs you want: all, new only, or one by one. You can also show only songs from today, the last 7 days or the last 30 days.
 4. Click **Convert**.
+
+Click a heading, such as **Modified** or **Artist**, to sort the list. Only the songs shown are converted.
 
 Songs that already have an MP3 in the output folder are shown as already done.
 
