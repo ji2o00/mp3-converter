@@ -2,7 +2,13 @@
 
 Converts your M4A and Opus music to MP3 while keeping the metadata.
 
-A small, simple desktop app for Linux Mint, Ubuntu and similar systems.
+A small, simple desktop app for Linux.
+
+> **Works on:** Linux Mint, Ubuntu, Debian and other systems that use `apt`.
+>
+> **Other Linux systems (Fedora, Arch and so on):** the installer can't fetch what it needs for you. Install `ffmpeg`, Python 3, `mutagen`, PyGObject and GTK 3 yourself first. Not tested.
+>
+> **Windows and Mac:** not supported.
 
 ## Why I made this
 
