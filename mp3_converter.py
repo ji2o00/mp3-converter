@@ -153,10 +153,11 @@ def main():
             box.pack_start(row, False, False, 0)
             row.pack_start(self.heading("3. Tick the songs to convert"), False, False, 0)
             self.search = Gtk.SearchEntry(placeholder_text="Search")
-            self.search.connect("search-changed", lambda *_: self.filter.refilter())
+            self.search.connect("search-changed", self.searched)
             row.pack_end(self.search, False, False, 0)
             self.pickers = []
-            for label, rule in (("None", lambda r: False), ("New only", lambda r: r[STATUS] == "New"), ("All", lambda r: True)):
+            self.new_only = lambda r: r[STATUS] == "New"
+            for label, rule in (("None", lambda r: False), ("New only", self.new_only), ("All", lambda r: True)):
                 b = Gtk.Button(label=label)
                 b.connect("clicked", lambda _b, rule=rule: self.tick(rule))
                 row.pack_end(b, False, False, 0)
@@ -225,7 +226,8 @@ def main():
             CONFIG.write_text(json.dumps(self.cfg))
             self.scan()
 
-        def scan(self, message=None):
+        def scan(self, message=None, keep=None):
+            """List the songs. New ones start ticked, unless keep says which to tick."""
             self.scan_id += 1
             me, src, dst = self.scan_id, self.src.chosen, self.dst.chosen
             self.store.clear()
@@ -254,16 +256,24 @@ def main():
                     return
                 self.songs, seen = songs, set()
                 order = sorted(range(len(songs)), key=lambda i: (songs[i]["artist"].casefold(), songs[i]["title"].casefold()))
+                rows = []
                 for i in order:
                     s = songs[i]
                     s_key = key_of(s["title"], s["artist"], s["album"])
                     status = "Already done" if s_key in have else "Duplicate" if s_key in seen else "New"
                     seen.add(s_key)
-                    self.store.append([status == "New", s["title"], s["artist"], s["album"], s["kind"], status, i])
+                    ticked = status == "New" if keep is None else s["path"] in keep
+                    rows.append([ticked, s["title"], s["artist"], s["album"], s["kind"], status, i])
+                for r in sorted(rows, key=lambda r: ("New", "Duplicate", "Already done").index(r[STATUS])):
+                    self.store.append(r)      # new songs first, so they are easy to see
                 if bad:
                     self.message = (self.message + " " if self.message else "") + (f"{bad} file{'' if bad == 1 else 's'} could not be read.")
                 self.refresh()
             threading.Thread(target=work, daemon=True).start()
+
+        def searched(self, *_):
+            self.filter.refilter()
+            self.refresh()
 
         def matches(self, model, it, _):
             q = self.search.get_text().casefold()
@@ -277,7 +287,11 @@ def main():
                 self.refresh()
 
         def tick(self, rule):
-            """Applies to the songs on show, so a search can be ticked by itself."""
+            """With a search, All and None change only the songs on show."""
+            if rule is self.new_only:
+                self.search.set_text("")
+                self.filter.refilter()
+                self.view.scroll_to_point(-1, 0)
             for r in self.filter:
                 it = self.filter.convert_iter_to_child_iter(r.iter)
                 self.store[it][TICK] = rule(self.store[it])
@@ -303,6 +317,9 @@ def main():
                 text = "Now choose where to save the MP3s."
             else:
                 text = f"{n} of {len(self.store)} songs ticked"
+                hidden = n - sum(r[TICK] for r in self.filter)
+                if hidden:
+                    text += f" ({hidden} hidden by your search)"
             self.info.set_text(text)
 
         def go_clicked(self, _b):
@@ -322,7 +339,7 @@ def main():
             threading.Thread(target=self.work, args=(songs, folder)).start()
 
         def work(self, songs, folder):
-            ok, problems = 0, []
+            ok, problems, left = 0, [], {s["path"] for s in songs}
             try:
                 folder.mkdir(parents=True, exist_ok=True)
                 plan = pick_names(songs, folder)
@@ -337,14 +354,16 @@ def main():
                     for i, task in enumerate(as_completed(tasks), 1):
                         name = tasks[task]["title"]
                         try:
-                            ok += bool(task.result())
+                            if task.result():
+                                ok += 1
+                                left.discard(tasks[task]["path"])
                         except Exception as e:
                             problems.append(f"{name}: {e}")
                         if not self.stop:
                             GLib.idle_add(self.progress, i, len(plan), name)
             except Exception as e:
                 problems.append(str(e))
-            GLib.idle_add(self.finished, ok, problems)
+            GLib.idle_add(self.finished, ok, problems, left)
 
         def progress(self, i, total, name):
             self.bar.set_fraction(i / total)
@@ -352,7 +371,7 @@ def main():
             if not self.stop:
                 self.info.set_text(f"Converted: {name}")
 
-        def finished(self, ok, problems):
+        def finished(self, ok, problems, left):
             stopped, self.busy, self.stop = self.stop, False, False
             if self.closing:
                 Gtk.main_quit()
@@ -366,7 +385,7 @@ def main():
                 d.format_secondary_text("\n".join(problems[:10]) + ("\n..." if len(problems) > 10 else ""))
                 d.connect("response", lambda d, _r: d.destroy())
                 d.show()
-            self.scan(text)
+            self.scan(text, keep=left)   # only songs that were not finished stay ticked
 
         def on_close(self, *_):
             if self.busy:
