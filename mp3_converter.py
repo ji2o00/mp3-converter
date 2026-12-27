@@ -1,8 +1,9 @@
 #!/usr/bin/python3
 """MP3 Converter: makes MP3 copies of M4A and Opus songs, keeping title,
 artist, album, cover and timed lyrics. The original songs are only read."""
-import base64, json, os, re, subprocess, sys, threading
+import base64, json, os, re, subprocess, threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from mutagen.flac import Picture
@@ -13,6 +14,7 @@ from mutagen.oggopus import OggOpus
 CONFIG = Path.home() / ".config" / "mp3-converter.json"
 MARK = "converted-by"
 KINDS = {".m4a": "M4A", ".opus": "Opus"}
+DATES = (("Any date", None), ("Today", 0), ("Last 7 days", 6), ("Last 30 days", 29))   # days before today
 
 
 # ---------- songs ----------
@@ -45,6 +47,7 @@ def read_song(path):
         if "metadata_block_picture" in t:
             s["cover"] = Picture(base64.b64decode(t["metadata_block_picture"][0])).data
     s["title"] = s["title"] or path.stem
+    s["time"] = int(path.stat().st_mtime)
     return s
 
 
@@ -127,14 +130,14 @@ def convert(s, out):
 def main():
     import gi
     gi.require_version("Gtk", "3.0")
-    from gi.repository import Gtk, GLib, Pango
+    from gi.repository import Gtk, GLib, GObject, Pango
 
-    TICK, TITLE, ARTIST, ALBUM, KIND, STATUS, INDEX = range(7)
+    TICK, TITLE, ARTIST, ALBUM, KIND, DATE, STATUS, INDEX, TIME = range(9)
 
     class Window(Gtk.Window):
         def __init__(self):
             super().__init__(title="MP3 Converter")
-            self.set_default_size(900, 640)
+            self.set_default_size(980, 660)
             self.set_icon_name("audio-x-generic")
             self.songs, self.busy, self.stop, self.scan_id, self.closing = [], False, False, 0, False
             try:
@@ -155,15 +158,22 @@ def main():
             self.search = Gtk.SearchEntry(placeholder_text="Search")
             self.search.connect("search-changed", self.searched)
             row.pack_end(self.search, False, False, 0)
+            self.dates = Gtk.ComboBoxText(tooltip_text="Show songs by the date their file was last modified")
+            for label, _days in DATES:
+                self.dates.append_text(label)
+            self.dates.set_active(0)
+            self.dates.connect("changed", self.searched)
+            row.pack_end(self.dates, False, False, 0)
             self.pickers = []
-            self.new_only = lambda r: r[STATUS] == "New"
-            for label, rule in (("None", lambda r: False), ("New only", self.new_only), ("All", lambda r: True)):
+            for label, rule in (("None", lambda r: False), ("New only", lambda r: r[STATUS] == "New"), ("All", lambda r: True)):
                 b = Gtk.Button(label=label)
                 b.connect("clicked", lambda _b, rule=rule: self.tick(rule))
                 row.pack_end(b, False, False, 0)
                 self.pickers.append(b)
 
-            self.store = Gtk.ListStore(bool, str, str, str, str, str, int)
+            self.store = Gtk.ListStore(bool, str, str, str, str, str, str, int, GObject.TYPE_INT64)
+            for col in (TITLE, ARTIST, ALBUM, KIND, STATUS):
+                self.store.set_sort_func(col, self.compare, col)
             self.filter = self.store.filter_new()
             self.filter.set_visible_func(self.matches)
             self.view = Gtk.TreeView(model=self.filter, enable_search=False)
@@ -171,11 +181,13 @@ def main():
             cell.connect("toggled", self.toggled)
             self.view.append_column(Gtk.TreeViewColumn("", cell, active=TICK))
             for name, col, wide in (("Title", TITLE, True), ("Artist", ARTIST, True), ("Album", ALBUM, True),
-                                    ("Type", KIND, False), ("Status", STATUS, False)):
+                                    ("Type", KIND, False), ("Modified", DATE, False), ("Status", STATUS, False)):
                 text = Gtk.CellRendererText(ellipsize=Pango.EllipsizeMode.END if wide else Pango.EllipsizeMode.NONE)
                 c = Gtk.TreeViewColumn(name, text, text=col)
                 c.set_resizable(True)
                 c.set_expand(wide)
+                c.set_clickable(True)
+                c.connect("clicked", self.sort, TIME if col == DATE else col)
                 self.view.append_column(c)
             scroll = Gtk.ScrolledWindow(shadow_type=Gtk.ShadowType.IN)
             scroll.add(self.view)
@@ -197,6 +209,23 @@ def main():
             self.connect("delete-event", self.on_close)
             self.show_all()
             self.scan()
+
+        def compare(self, model, a, b, col):
+            x, y = model[a][col].casefold(), model[b][col].casefold()
+            return (x > y) - (x < y)
+
+        def sort(self, column, col):
+            """Click a heading to sort by it, and again to reverse. Dates start with the newest."""
+            up, down = Gtk.SortType.ASCENDING, Gtk.SortType.DESCENDING
+            if column.get_sort_indicator():
+                order = down if column.get_sort_order() == up else up
+            else:
+                order = down if col == TIME else up
+            for c in self.view.get_columns():
+                c.set_sort_indicator(c is column)
+            column.set_sort_order(order)
+            self.store.set_sort_column_id(col, order)
+            self.view.scroll_to_point(-1, 0)
 
         def heading(self, text):
             label = Gtk.Label(xalign=0)
@@ -263,7 +292,8 @@ def main():
                     status = "Already done" if s_key in have else "Duplicate" if s_key in seen else "New"
                     seen.add(s_key)
                     ticked = status == "New" if keep is None else s["path"] in keep
-                    rows.append([ticked, s["title"], s["artist"], s["album"], s["kind"], status, i])
+                    rows.append([ticked, s["title"], s["artist"], s["album"], s["kind"],
+                                 datetime.fromtimestamp(s["time"]).strftime("%d %b %Y, %H:%M"), status, i, s["time"]])
                 for r in sorted(rows, key=lambda r: ("New", "Duplicate", "Already done").index(r[STATUS])):
                     self.store.append(r)      # new songs first, so they are easy to see
                 if bad:
@@ -272,10 +302,16 @@ def main():
             threading.Thread(target=work, daemon=True).start()
 
         def searched(self, *_):
+            self.message = None
             self.filter.refilter()
             self.refresh()
 
         def matches(self, model, it, _):
+            days = DATES[self.dates.get_active()][1]
+            if days is not None:
+                midnight = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+                if model[it][TIME] < (midnight - timedelta(days=days)).timestamp():
+                    return False
             q = self.search.get_text().casefold()
             return not q or any(q in (model[it][c] or "").casefold() for c in (TITLE, ARTIST, ALBUM))
 
@@ -287,11 +323,7 @@ def main():
                 self.refresh()
 
         def tick(self, rule):
-            """With a search, All and None change only the songs on show."""
-            if rule is self.new_only:
-                self.search.set_text("")
-                self.filter.refilter()
-                self.view.scroll_to_point(-1, 0)
+            """Changes only the songs on show."""
             for r in self.filter:
                 it = self.filter.convert_iter_to_child_iter(r.iter)
                 self.store[it][TICK] = rule(self.store[it])
@@ -299,11 +331,11 @@ def main():
             self.refresh()
 
         def refresh(self):
-            n = sum(r[TICK] for r in self.store)
+            n = sum(r[TICK] for r in self.filter)      # only songs on show are converted
             self.go.set_label("Stop" if self.busy else f"Convert {n} song{'' if n == 1 else 's'}" if n else "Convert")
             self.go.set_sensitive(self.busy and not self.stop or bool(n and self.dst.chosen) and not self.busy)
             self.open.set_sensitive(bool(self.dst.chosen))
-            for w in [self.src, self.dst, self.search, *self.pickers]:
+            for w in [self.src, self.dst, self.search, self.dates, *self.pickers]:
                 w.set_sensitive(not self.busy)
             if self.busy:
                 return
@@ -315,11 +347,12 @@ def main():
                 text = "No M4A or Opus songs in this folder."
             elif not self.dst.chosen:
                 text = "Now choose where to save the MP3s."
+            elif not len(self.filter):
+                text = "No songs match this date or search."
             else:
-                text = f"{n} of {len(self.store)} songs ticked"
-                hidden = n - sum(r[TICK] for r in self.filter)
-                if hidden:
-                    text += f" ({hidden} hidden by your search)"
+                text = f"{n} of {len(self.filter)} songs ticked"
+                if len(self.filter) < len(self.store):
+                    text += f" ({len(self.store)} in the folder). Only the songs shown will be converted."
             self.info.set_text(text)
 
         def go_clicked(self, _b):
@@ -328,7 +361,8 @@ def main():
                 self.info.set_text("Stopping after the current songs...")
                 self.refresh()
                 return
-            songs = [self.songs[r[INDEX]] for r in self.store if r[TICK]]
+            songs = [self.songs[r[INDEX]] for r in self.filter if r[TICK]]
+            chosen = {self.songs[r[INDEX]]["path"] for r in self.store if r[TICK]}
             folder = Path(self.dst.chosen)
             self.busy, self.stop = True, False
             self.bar.set_fraction(0)
@@ -336,10 +370,10 @@ def main():
             self.bar.show()
             self.refresh()
             self.info.set_text("Converting...")
-            threading.Thread(target=self.work, args=(songs, folder)).start()
+            threading.Thread(target=self.work, args=(songs, folder, chosen)).start()
 
-        def work(self, songs, folder):
-            ok, problems, left = 0, [], {s["path"] for s in songs}
+        def work(self, songs, folder, chosen):
+            ok, problems, left = 0, [], chosen
             try:
                 folder.mkdir(parents=True, exist_ok=True)
                 plan = pick_names(songs, folder)
