@@ -18,16 +18,24 @@ DATES = (("Any date", None), ("Today", 0), ("Last 7 days", 6), ("Last 30 days", 
 
 
 # ---------- songs ----------
+def join(name, values):
+    """Songs can have several artists. MP3 tags list them with a slash between."""
+    values = [str(v) for v in values if str(v).strip()]
+    return "/".join(values) if name in ("artist", "albumartist", "genre") else values[0] if values else ""
+
+
 def read_song(path):
     """Return the song's details in one common form."""
     s = dict(path=path, kind=KINDS[path.suffix.lower()], title="", artist="", album="",
-             albumartist="", date="", genre="", track="", disc="", lyrics="", cover=None)
+             albumartist="", date="", genre="", track="", disc="", lyrics="", cover=None, artists=[])
     if s["kind"] == "M4A":
         t = MP4(path).tags or {}
         for name, key in (("title", "\xa9nam"), ("artist", "\xa9ART"), ("album", "\xa9alb"), ("albumartist", "aART"),
                           ("date", "\xa9day"), ("genre", "\xa9gen"), ("lyrics", "\xa9lyr")):
             if t.get(key):
-                s[name] = str(t[key][0])
+                s[name] = join(name, t[key])
+                if name == "artist":
+                    s["artists"] = [str(a) for a in t[key]]
         for name, key in (("track", "trkn"), ("disc", "disk")):
             if t.get(key) and t[key][0][0]:
                 a, b = t[key][0]
@@ -42,7 +50,9 @@ def read_song(path):
                            ("lyrics", ["syncedlyrics", "lyrics", "unsyncedlyrics"])):
             for k in keys:
                 if k in t and t[k][0]:
-                    s[name] = str(t[k][0])
+                    s[name] = join(name, t[k])
+                    if name == "artist":
+                        s["artists"] = list(t[k])
                     break
         if "metadata_block_picture" in t:
             s["cover"] = Picture(base64.b64decode(t["metadata_block_picture"][0])).data
@@ -52,6 +62,7 @@ def read_song(path):
 
 
 def key_of(title, artist, album):
+    artist = "/".join(a.strip() for a in artist.split("/"))
     return tuple(x.strip().casefold() for x in (title, artist, album))
 
 
@@ -63,7 +74,7 @@ def scan_output(folder):
             if p.suffix.lower() == ".mp3" and p.is_file():
                 try:
                     t = ID3(p)
-                    k = key_of(*(str(t[f].text[0]) if f in t and t[f].text else "" for f in ("TIT2", "TPE1", "TALB")))
+                    k = key_of(*("/".join(map(str, t[f].text)) if f in t else "" for f in ("TIT2", "TPE1", "TALB")))
                     ours = p if t.getall("TXXX:" + MARK) else None
                     found[k] = ours or found.get(k)
                 except Exception:
@@ -85,11 +96,13 @@ def pick_names(songs, folder):
     used = {p.name.casefold() for p in folder.iterdir()}
     plan = []
     for s in songs:
-        k = key_of(s["title"], s["artist"], s["album"])
-        if done.get(k):                      # made by this app before: refresh it
-            plan.append((s, done.pop(k)))
+        first = s["artists"][0] if s["artists"] else ""
+        keys = [key_of(s["title"], a, s["album"]) for a in (s["artist"], first)]
+        k = next((k for k in keys if done.get(k)), None)
+        if k:                                # made by this app before: refresh it
+            plan.append((s, done.pop(k)))    # (older versions saved only the first artist)
             continue
-        base = clean(f'{s["artist"]} - {s["title"]}' if s["artist"] else s["title"])
+        base = clean(f'{first} - {s["title"]}' if first else s["title"])
         name = short(base) + ".mp3"
         if name.casefold() in used and s["album"]:
             name = short(f'{base} ({clean(s["album"])})') + ".mp3"
@@ -292,7 +305,7 @@ def main():
                     status = "Already done" if s_key in have else "Duplicate" if s_key in seen else "New"
                     seen.add(s_key)
                     ticked = status == "New" if keep is None else s["path"] in keep
-                    rows.append([ticked, s["title"], s["artist"], s["album"], s["kind"],
+                    rows.append([ticked, s["title"], ", ".join(s["artists"]), s["album"], s["kind"],
                                  datetime.fromtimestamp(s["time"]).strftime("%d %b %Y, %H:%M"), status, i, s["time"]])
                 for r in sorted(rows, key=lambda r: ("New", "Duplicate", "Already done").index(r[STATUS])):
                     self.store.append(r)      # new songs first, so they are easy to see
